@@ -1,0 +1,99 @@
+name: Release Parquet
+
+# Exports the current tokens artifacts as Parquet (mvp-export) and publishes
+# them as a GitHub release, tagged tokens-<YYYY.MM> (then .1, .2, ... for
+# further releases in the same month).
+#
+# Each corpus is pinned to the digest its :latest had when the run started;
+# the release's manifest.json records it along with the corpus and pipeline
+# commits. Corpora with no "license" in corpora.json are left out.
+
+on:
+  schedule:
+    # Monthly, ahead of that night's tokenization.
+    - cron: "41 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create the release as a draft, to look over before publishing.
+        type: boolean
+        default: false
+
+permissions:
+  # To create the release and its tag.
+  contents: write
+  packages: read
+
+concurrency:
+  group: release-parquet
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install oras
+        uses: oras-project/setup-oras@v2
+
+      - name: Resolve tokens artifacts
+        run: |
+          scripts/resolve_release_sources.sh > sources.json
+          cat sources.json
+
+      - name: Pull tokens artifacts
+        run: |
+          jq -r 'to_entries[] | "\(.key) \(.value.artifact)"' sources.json > artifacts.txt
+          while read -r name artifact; do
+            mkdir -p "tokens/${name}" "dl/${name}"
+            oras pull "$artifact" -o "dl/${name}"
+            tar --zstd -xf "dl/${name}/tokens.tar.zst" -C "tokens/${name}"
+            rm -rf "dl/${name}"
+          done < artifacts.txt
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Export Parquet
+        run: |
+          uv sync
+          args=()
+          for name in $(jq -r 'keys_unsorted[]' sources.json); do
+            args+=(--corpus "${name}=tokens/${name}")
+          done
+          uv run mvp-export "${args[@]}" --sources sources.json --out out
+
+      - name: Smoke-test export
+        run: uv run python scripts/smoke_test_parquet.py out
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft || false }}
+        run: |
+          base="tokens-$(date -u +%Y.%m)"
+          tag=$base
+          n=0
+          while gh release view "$tag" >/dev/null 2>&1; do
+            n=$((n + 1))
+            tag="${base}.${n}"
+          done
+          jq -r -f scripts/release_notes.jq out/manifest.json > notes.md
+          # gh uploads to a draft and publishes it once every file is up.
+          gh release create "$tag" out/*.parquet out/manifest.json \
+            --target "$GITHUB_SHA" \
+            --title "Tokens ${tag#tokens-}" \
+            --notes-file notes.md \
+            --draft="$DRAFT"

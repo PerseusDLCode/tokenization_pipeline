@@ -17,6 +17,7 @@ corpus repo ──mvp-pipeline──► tokens tree ──mvp-index──► sea
 | `mvp-tokenize` | Writes one token sidecar per chunk. Greek and Latin go through LatinCy's spaCy pipelines (tagger, morphologizer, lemmatizers; no parser/NER), so every token gets a lemma, UPOS and UD features. Other languages are tokenized only, with stanza. |
 | `mvp-analyze` | Full stanza/spaCy analysis (including dependency parses) for any language. Not used by CI. |
 | `mvp-index` | Builds the corpus search index from one or more tokens trees. |
+| `mvp-export` | Exports tokens trees as Parquet, one row per token. |
 
 ```sh
 uv run mvp-pipeline --corpus-root ../corpora/canonical-latinLit \
@@ -73,6 +74,48 @@ schema in full. In brief:
   each version's default citation scheme, since alternate schemes would
   double every hit.
 
+## Parquet releases
+
+Each [release](https://github.com/PerseusDLCode/tokenization_pipeline/releases)
+tagged `tokens-<YYYY.MM>` holds the tokenized corpora as Parquet:
+
+- `<corpus>.parquet` has one row per token, in reading order.
+- `documents.parquet` has one row per edition or translation: title, author,
+  declared language, editors, publication details and counts.
+- `manifest.json` records the commits and artifact digests each file was built
+  from, the model versions, row counts and checksums.
+
+```sql
+-- DuckDB: the works that use a lemma most
+SELECT d.author, d.title, count(*) AS n
+FROM 'greeklit.parquet' t JOIN 'documents.parquet' d USING (corpus, base_urn)
+WHERE t.lemma = 'μῆνις'
+GROUP BY ALL ORDER BY n DESC;
+```
+
+| Token column | |
+|---|---|
+| `corpus`, `base_urn` | The edition; joins to `documents.parquet`. |
+| `ref`, `seq` | The chunk's citation, and the token's position in it (from 0). |
+| `lang` | The language *detected* for the chunk, which chose its models. It can be wrong for a short or mixed chunk, and can differ from `documents.language`, which is what the edition declares. |
+| `text`, `urn` | The token as printed, and its citable URN (null for punctuation). |
+| `lemma`, `upos`, `xpos`, `feats` | Analysis, for chunks detected as Greek or Latin; null otherwise. |
+| `whitespace` | Whether whitespace follows the token. |
+| `start_char`, `end_char` | Offsets into the chunk's text. |
+
+Only each version's default citation scheme is exported, as in the search
+index, so every word of an edition appears once. A work's several editions and
+translations are all included, each under its own `base_urn`. A few editions
+are in more than one corpus, so join on both `corpus` and `base_urn`. Sidecars
+left over from before `tokens-manifest.json` existed are skipped;
+`manifest.json` counts them as `skipped_versions`. Chunks whose citation is
+missing a level, because of a broken `citeStructure` in the source, are skipped
+too and counted as `skipped_chunks`.
+
+The files contain the full texts, so **each corpus's own license applies**, not
+this repository's. It is the `license` in `corpora.json`, and a corpus without
+one is left out of releases.
+
 ## CI
 
 - **`tokenize-corpus.yml`** runs nightly, on `workflow_dispatch`, and on a
@@ -88,9 +131,15 @@ schema in full. In brief:
     (`scripts/smoke_test_index.py`), and pushes
     `ghcr.io/perseusdlcode/mvp-search-index:latest`.
   - MinimumViablePerseus's `deploy/cron-deploy.sh` pulls it within 10 minutes.
+- **`release-parquet.yml`** runs monthly and on `workflow_dispatch` (with an
+  option to create a draft).
+  - It pins each licensed corpus's `:latest`, runs `mvp-export`, smoke-tests
+    the result (`scripts/smoke_test_parquet.py`), and publishes the release.
+  - It stops if a `:latest` comes from a partial run (see below).
 
-**To add a corpus,** add it to `corpora.json`. Both workflows read that list.
-The search index then picks the corpus up automatically.
+**To add a corpus,** add it to `corpora.json`. All three workflows read that
+list. The search index then picks the corpus up automatically; releases include
+it once its `license` is set (an SPDX identifier).
 
 ### Long runs
 

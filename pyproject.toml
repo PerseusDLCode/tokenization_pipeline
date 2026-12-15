@@ -17,6 +17,7 @@ dependencies = [
     "spacy>=3.8.15",
     "stanza>=1.14.0",
     "zstandard>=0.23.0",
+    "pyarrow>=21",
 ]
 
 [project.scripts]
@@ -24,6 +25,7 @@ mvp-tokenize = "mvp_tokenization.run_tokenizer:main"
 mvp-analyze = "mvp_tokenization.run_analyzer:main"
 mvp-pipeline = "mvp_tokenization.run_corpus:main"
 mvp-index = "mvp_tokenization.build_index:main"
+mvp-export = "mvp_tokenization.export_parquet:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
