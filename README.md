@@ -108,9 +108,9 @@ index, so every word of an edition appears once. A work's several editions and
 translations are all included, each under its own `base_urn`. A few editions
 are in more than one corpus, so join on both `corpus` and `base_urn`. Sidecars
 left over from before `tokens-manifest.json` existed are skipped;
-`manifest.json` counts them as `skipped_versions`. Chunks whose citation is
-missing a level, because of a broken `citeStructure` in the source, are skipped
-too and counted as `skipped_chunks`.
+`manifest.json` counts them as `skipped_versions`. Chunks with a wrong
+citation because of a broken `citeStructure` in the source (a missing level, or
+a whole URN as the passage) are skipped too and counted as `skipped_chunks`.
 
 The files contain the full texts, so **each corpus's own license applies**, not
 this repository's. It is the `license` in `corpora.json`, and a corpus without

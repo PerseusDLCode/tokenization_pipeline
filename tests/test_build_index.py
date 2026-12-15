@@ -155,3 +155,16 @@ def test_chunk_context_is_indexed_by_seq(tmp_path, monkeypatch):
     ).fetchone()
     assert tokens[seq].strip() == "μῆνιν"
 
+
+def test_colon_refs_are_indexed_and_doubled_urns_are_not(tmp_path):
+    root = _corpus(tmp_path)
+    version = root / "greekLit" / "tlg0012" / "tlg001" / "perseus-grc2"
+    for name, urn in {"2:35": f"{BASE}:2:35", "doubled": f"{BASE}:{BASE}.1"}.items():
+        _write_sidecar(
+            version / f"{name}.tokens.json.zst", urn, "grc", [_token("θεά", 1, chunk=urn)]
+        )
+    out = tmp_path / "out"
+    manifest = write_index([root], out)
+    conn = sqlite3.connect(out / manifest["db"])
+    refs = {ref for (ref,) in conn.execute("SELECT ref FROM chunks")}
+    assert refs == {"1.2", "1.10", "2:35"}

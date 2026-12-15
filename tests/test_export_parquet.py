@@ -179,9 +179,10 @@ def test_ref_may_contain_colons(corpus, tmp_path, has_metadata):
     assert [(r["base_urn"], r["ref"]) for r in rows if r["text"] == "θεά"] == [(BASE, ref)]
 
 
-def test_chunk_from_another_text_is_skipped(corpus, tmp_path):
+@pytest.mark.parametrize("urn", [f"{ENG}:9", f"{BASE}:{BASE}.9"])
+def test_chunk_with_wrong_or_doubled_urn_is_skipped(corpus, tmp_path, urn):
     grc = corpus / "greekLit" / "tlg0012" / "tlg001" / "perseus-grc2"
-    _write_sidecar(grc / "9.tokens.json.zst", f"{ENG}:9", "grc", [_token(f"{ENG}:9", "θεά")])
+    _write_sidecar(grc / "9.tokens.json.zst", urn, "grc", [_token(urn, "θεά")])
     _out, manifest, rows = _export(corpus, tmp_path)
     assert "θεά" not in [r["text"] for r in rows]
     assert manifest["corpora"]["greeklit"]["skipped_chunks"] == 1

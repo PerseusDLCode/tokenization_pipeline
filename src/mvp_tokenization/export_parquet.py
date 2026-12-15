@@ -37,6 +37,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import zstandard
+from perseus_cts.urn import is_doubled, split_passage
 
 from mvp_tokenization.build_index import (
     SIDECAR_SUFFIX,
@@ -181,12 +182,14 @@ def export_corpus(corpus: str, tokens_root: Path, out_path: Path) -> tuple[list[
         for sidecar in _ordered_sidecars(version_dir):
             data = json.loads(decompressor.decompress(sidecar.read_bytes()))
             urn = data["urn"]
-            # urn:cts:<namespace>:<work>:<ref>, where <ref> may itself contain
-            # colons (e.g. "text=F:book=5:letter=7").
-            base_urn = base_urn or ":".join(urn.split(":")[:4])
-            ref = urn.removeprefix(f"{base_urn}:")
-            if ref == urn:
-                print(f"  skipping {sidecar}: {urn} not in {base_urn}", file=sys.stderr)
+            chunk_base, ref = split_passage(urn)
+            base_urn = base_urn or chunk_base
+            # Same rule as the search index, so the two agree on what's in a text.
+            if chunk_base != base_urn or is_doubled(urn):
+                print(
+                    f"  skipping {sidecar}: {urn} is not a passage of {base_urn}",
+                    file=sys.stderr,
+                )
                 totals["skipped_chunks"] += 1
                 continue
             tokens = data.get("tokens", [])
