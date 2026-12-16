@@ -53,6 +53,7 @@ from collections import Counter
 from pathlib import Path
 
 import zstandard
+from perseus_cts.urn import is_doubled, split_passage
 
 from mvp_tokenization.normalize import is_apostrophe, loose_key, match_key
 
@@ -288,11 +289,13 @@ def build_index(
                     skipped_chunks += 1
                     continue
                 urn = data["urn"]
-                chunk_base, _, ref = urn.rpartition(":")
+                chunk_base, ref = split_passage(urn)
                 base_urn = base_urn or chunk_base
-                if chunk_base != base_urn:
+                # A doubled URN means the source's refsDecl is wrong; the
+                # citation isn't one a reader could use.
+                if chunk_base != base_urn or is_doubled(urn):
                     print(
-                        f"  skipping {sidecar}: {urn} not in {base_urn}",
+                        f"  skipping {sidecar}: {urn} is not a passage of {base_urn}",
                         file=sys.stderr,
                     )
                     skipped_chunks += 1
