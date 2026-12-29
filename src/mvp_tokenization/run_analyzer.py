@@ -42,11 +42,14 @@ import spacy
 import stanza
 import zstandard
 from spacy.language import Language as SpacyLanguage
-from spacy.tokens import Doc as SpacyDoc
 from stanza.models.common.doc import Document as StanzaDocument
 from stanza.pipeline.core import Pipeline as StanzaPipeline
 
-from mvp_tokenization.run_tokenizer import _iter_chunk_files, _primary_text
+from mvp_tokenization.run_tokenizer import (
+    _iter_chunk_files,
+    _primary_text,
+    _spacy_token_dicts,
+)
 
 _ZSTD_LEVEL = 19
 
@@ -137,37 +140,6 @@ def _stanza_token_dicts(doc: StanzaDocument) -> list[dict]:
     ]
 
 
-def _spacy_token_dicts(doc: SpacyDoc) -> list[dict]:
-    return [
-        {
-            "end_char": token.idx + len(token.text),
-            "id": [token.i],
-            "misc": None,
-            "ner": token.ent_type_ or None,
-            "start_char": token.idx,
-            "text": token.text,
-            "whitespace": bool(token.whitespace_),
-            "words": [
-                {
-                    "id": token.i,
-                    "deprel": token.dep_ or None,
-                    "deps": None,
-                    "feats": str(token.morph) or None,
-                    "head": (
-                        token.head.i if token.dep_ and token.dep_ != "ROOT" else None
-                    ),
-                    "lemma": token.lemma_ or None,
-                    "misc": None,
-                    "text": token.text,
-                    "upos": token.pos_ or None,
-                    "xpos": token.tag_ or None,
-                }
-            ],
-        }
-        for token in doc
-    ]
-
-
 def _analyze(
     chunk_urn: str, primary_text: str, model_dir: str
 ) -> tuple[str, list[dict]]:
@@ -177,7 +149,9 @@ def _analyze(
     lang = _identify_lang(primary_text, model_dir)
 
     if lang in SPACY_MODELS:
-        raw_tokens = _spacy_token_dicts(_get_spacy_pipeline(lang)(primary_text))
+        raw_tokens = _spacy_token_dicts(
+            _get_spacy_pipeline(lang)(primary_text), primary_text
+        )
     else:
         raw_tokens = _stanza_token_dicts(
             _get_stanza_pipeline(lang, model_dir)(primary_text)
