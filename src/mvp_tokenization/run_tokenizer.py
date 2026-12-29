@@ -24,6 +24,7 @@ HTTP path's server-liveness/readiness problem in CI).
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -56,7 +57,9 @@ _BATCH_SIZE = 256
 
 # Bump when the sidecar contents change for reasons the model versions don't
 # capture (e.g. how token text or URNs are derived), to force a rebuild.
-SIDECAR_SCHEMA = 2
+# v3: token offsets are remapped back to source-text coordinates when the
+# model's tokenizer rewrites its input (see _offset_maps).
+SIDECAR_SCHEMA = 3
 
 TOKENS_MANIFEST = "tokens-manifest.json"
 # Copied verbatim from each proto version dir so the tokens artifact alone
@@ -135,7 +138,9 @@ def pipeline_version(lang: str) -> str:
         model = SPACY_MODELS[lang]
         mode = "analyze" if lang in ANALYZE_LANGS else "tokenize"
         model_version = package_version(model.replace("_", "-"))
-        return f"{SIDECAR_SCHEMA}:spacy-{spacy.__version__}:{model}-{model_version}:{mode}"
+        return (
+            f"{SIDECAR_SCHEMA}:spacy-{spacy.__version__}:{model}-{model_version}:{mode}"
+        )
     if lang:
         return f"{SIDECAR_SCHEMA}:stanza-{stanza.__version__}:tokenize"
     return f"{SIDECAR_SCHEMA}:empty"
@@ -171,35 +176,183 @@ def _stanza_token_dicts(doc: StanzaDocument) -> list[dict]:
     ]
 
 
-def _spacy_token_dicts(doc: SpacyDoc) -> list[dict]:
-    return [
-        {
-            "end_char": token.idx + len(token.text),
-            "id": [token.i],
-            "misc": None,
-            "ner": token.ent_type_ or None,
-            "start_char": token.idx,
-            "text": token.text,
-            "whitespace": bool(token.whitespace_),
-            "words": [
-                {
-                    "id": token.i,
-                    "deprel": token.dep_ or None,
-                    "deps": None,
-                    "feats": str(token.morph) or None,
-                    "head": (
-                        token.head.i if token.dep_ and token.dep_ != "ROOT" else None
-                    ),
-                    "lemma": token.lemma_ or None,
-                    "misc": None,
-                    "text": token.text,
-                    "upos": token.pos_ or None,
-                    "xpos": token.tag_ or None,
-                }
-            ],
-        }
-        for token in doc
-    ]
+# LatinCy's Latin tokenizer (la_core_web_lg) preprocesses text before
+# tokenizing -- expanding ligatures, stripping macrons and accents, folding
+# v→u/j→i, and collapsing and edge-stripping whitespace -- so its token
+# offsets are coordinates into the preprocessed string (doc.text), not the
+# text we handed it. Left uncorrected, every length-changing rewrite shifts
+# all subsequent offsets, and the reading view (which slices token text from
+# the source and matches tokens to text runs by offset) renders mangled
+# words. These helpers map model offsets back to source coordinates.
+_LIGATURE_EXPANSIONS = {"æ": "ae", "œ": "oe", "Æ": "Ae", "Œ": "Oe"}
+
+
+def _fold_char(char: str) -> str:
+    """Return the form of a single source character the tokenizer sees:
+    macrons/accents stripped (via NFD) and v→u/j→i folded."""
+    decomposed = unicodedata.normalize("NFD", char)
+    stripped = "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+    return (
+        stripped.replace("v", "u").replace("V", "U").replace("j", "i").replace("J", "I")
+    )
+
+
+def _offset_maps(source: str, doc_text: str) -> tuple[list[int], list[int]]:
+    """Map doc_text boundary positions back to source boundary positions.
+
+    Returns (start_map, end_map) such that a token spanning doc_text[s:e]
+    corresponds to source[start_map[s]:end_map[e]]: start_map[j] is where
+    the doc_text character at j begins in source, and end_map[j] is where
+    the doc_text character at j-1 ends in source.
+
+    The common case is a linear walk that understands the tokenizer's
+    normalizations; anything it cannot explain falls back to a difflib
+    alignment, which handles arbitrary rewrites but is far slower.
+    """
+    n = len(doc_text)
+    spans: list[tuple[int, int]] = []  # source span of each doc_text char
+    i = j = 0
+    while j < n and i < len(source):
+        sc, dc = source[i], doc_text[j]
+        if (
+            i + 1 < len(source)
+            and unicodedata.category(source[i + 1]) == "Mn"
+            and _fold_char(sc) == dc
+        ):
+            # base char + combining mark, tokenized as the bare base char
+            spans.append((i, i + 2))
+            i += 2
+            j += 1
+        elif sc == dc:
+            spans.append((i, i + 1))
+            i += 1
+            j += 1
+        elif sc.isspace():
+            # whitespace run collapsed to one space, or stripped at an edge
+            k = i + 1
+            while k < len(source) and source[k].isspace():
+                k += 1
+            if dc.isspace():
+                spans.append((i, k))
+                j += 1
+            i = k
+        elif dc.isspace():
+            spans.append((i, i))  # doc_text-only whitespace (not expected)
+            j += 1
+        elif (
+            sc in _LIGATURE_EXPANSIONS
+            and doc_text[j : j + 2] == _LIGATURE_EXPANSIONS[sc]
+        ):
+            spans.extend([(i, i + 1)] * 2)
+            i += 1
+            j += 2
+        else:
+            folded = _fold_char(sc)
+            if folded and doc_text[j : j + len(folded)] == folded:
+                spans.extend([(i, i + 1)] * len(folded))
+                i += 1
+                j += len(folded)
+            else:
+                break  # unexplained rewrite; use the difflib fallback
+    while i < len(source) and source[i].isspace():
+        i += 1  # trailing whitespace stripped at the edge
+    if i == len(source) and j == n and len(spans) == n:
+        start_map = [0] * (n + 1)
+        end_map = [0] * (n + 1)
+        for j, (s, e) in enumerate(spans):
+            start_map[j] = s
+            end_map[j + 1] = e
+        start_map[n] = len(source)
+        return start_map, end_map
+    return _offset_maps_via_difflib(source, doc_text)
+
+
+def _offset_maps_via_difflib(source: str, doc_text: str) -> tuple[list[int], list[int]]:
+    """Fallback alignment for rewrites the linear walk cannot explain.
+
+    Quadratic worst case, so only used when the walk fails. Equal blocks
+    map 1:1; replacements map proportionally (floor for starts, ceil for
+    ends, so a slice never cuts a source character in half); deletions map
+    a token start past the deleted characters and a token end before them;
+    insertions map to an empty source span.
+    """
+    n = len(doc_text)
+    start_map = [0] * (n + 1)
+    end_map = [0] * (n + 1)
+    start_map[n] = len(source)
+    matcher = difflib.SequenceMatcher(None, source, doc_text, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for k in range(j2 - j1):
+                start_map[j1 + k] = i1 + k
+                end_map[j1 + k + 1] = i1 + k + 1
+        elif tag == "replace":
+            src_len, doc_len = i2 - i1, j2 - j1
+            for k in range(doc_len):
+                start_map[j1 + k] = i1 + (k * src_len) // doc_len
+                end_map[j1 + k + 1] = i1 + -(-((k + 1) * src_len) // doc_len)
+        elif tag == "delete":
+            start_map[j1] = i2
+            end_map[j1] = i1
+        else:  # insert
+            for k in range(j2 - j1 + 1):
+                start_map[j1 + k] = i1
+                end_map[j1 + k] = i1
+    return start_map, end_map
+
+
+def _spacy_token_dicts(doc: SpacyDoc, source: str | None = None) -> list[dict]:
+    # When the tokenizer rewrote its input (doc.text != source), remap each
+    # token's span back to source coordinates -- see _offset_maps. Models
+    # with a stock spaCy tokenizer (e.g. grc) leave doc.text untouched and
+    # skip the remap entirely.
+    start_map: list[int] | None = None
+    end_map: list[int] | None = None
+    if source is not None and doc.text != source:
+        start_map, end_map = _offset_maps(source, doc.text)
+
+    tokens = []
+    for token in doc:
+        start = token.idx
+        end = token.idx + len(token.text)
+        whitespace = bool(token.whitespace_)
+        if start_map is not None:
+            start = start_map[start]
+            end = end_map[end]
+            # Derive the trailing-whitespace flag from the source: the
+            # tokenizer strips edge whitespace from doc.text, which would
+            # otherwise glue this token to the next segment's first token.
+            whitespace = bool(source[end : end + 1].isspace())
+        tokens.append(
+            {
+                "end_char": end,
+                "id": [token.i],
+                "misc": None,
+                "ner": token.ent_type_ or None,
+                "start_char": start,
+                "text": token.text,
+                "whitespace": whitespace,
+                "words": [
+                    {
+                        "id": token.i,
+                        "deprel": token.dep_ or None,
+                        "deps": None,
+                        "feats": str(token.morph) or None,
+                        "head": (
+                            token.head.i
+                            if token.dep_ and token.dep_ != "ROOT"
+                            else None
+                        ),
+                        "lemma": token.lemma_ or None,
+                        "misc": None,
+                        "text": token.text,
+                        "upos": token.pos_ or None,
+                        "xpos": token.tag_ or None,
+                    }
+                ],
+            }
+        )
+    return tokens
 
 
 def _finalize_tokens(
@@ -298,17 +451,21 @@ def _shift(tokens: list[dict], chars: int, index: int) -> list[dict]:
 
 
 def _raw_tokens(lang: str, texts: list[str], model_dir: str) -> list[list[dict]]:
-    pieces = [(i, offset, seg) for i, text in enumerate(texts) for offset, seg in _segments(text)]
+    pieces = [
+        (i, offset, seg)
+        for i, text in enumerate(texts)
+        for offset, seg in _segments(text)
+    ]
     segs = [seg for _i, _offset, seg in pieces]
     if lang in ANALYZE_LANGS:
         # Batched: per-call overhead dominates for short chunks.
         docs = _get_spacy_pipeline(lang).pipe(segs, batch_size=_SPACY_BATCH_SIZE)
-        seg_tokens = (_spacy_token_dicts(doc) for doc in docs)
+        seg_tokens = (_spacy_token_dicts(doc, seg) for doc, seg in zip(docs, segs))
     elif lang in SPACY_MODELS:
         # Bare tokenizer, not the full pipeline -- no tagger/lemmatizer
         # inference, even though the model is loaded.
         docs = _get_spacy_pipeline(lang).tokenizer.pipe(segs)
-        seg_tokens = (_spacy_token_dicts(doc) for doc in docs)
+        seg_tokens = (_spacy_token_dicts(doc, seg) for doc, seg in zip(docs, segs))
     else:
         pipeline = _get_stanza_pipeline(lang, model_dir)
         seg_tokens = (_stanza_token_dicts(pipeline(seg)) for seg in segs)
@@ -352,7 +509,8 @@ def _tokenize_batch(
         for i, tokens in zip(indices, raw):
             urn, text = items[i]
             results[i] = (
-                tokens if isinstance(tokens, Exception)
+                tokens
+                if isinstance(tokens, Exception)
                 else (lang, _finalize_tokens(urn, text, tokens))
             )
     return results
@@ -442,7 +600,9 @@ def _process_chunks(
     for chunk_file in chunk_files:
         source_sha = hashlib.sha256(chunk_file.read_bytes()).hexdigest()
         sidecar = sidecar_dir / token_sidecar_name(chunk_file)
-        if not force and _is_up_to_date(manifest.get(chunk_file.name), source_sha, sidecar):
+        if not force and _is_up_to_date(
+            manifest.get(chunk_file.name), source_sha, sidecar
+        ):
             counts["skipped"] += 1
             continue
         if _past(deadline):
@@ -461,7 +621,9 @@ def _process_chunks(
             counts["deferred"] += len(pending) - start
             break
         batch = pending[start : start + _BATCH_SIZE]
-        results = _tokenize_batch([(urn, text) for _f, _s, urn, text in batch], model_dir)
+        results = _tokenize_batch(
+            [(urn, text) for _f, _s, urn, text in batch], model_dir
+        )
         compressor = zstandard.ZstdCompressor(level=_ZSTD_LEVEL)
         for (chunk_file, source_sha, cts_urn, _text), result in zip(batch, results):
             if isinstance(result, Exception):
@@ -579,7 +741,10 @@ def tokenize_dir(
         pruned += _prune_missing_works(proto_dir, tokens_dir)
 
     if deferred:
-        print(f"Time budget spent: {deferred} chunks deferred to the next run.", flush=True)
+        print(
+            f"Time budget spent: {deferred} chunks deferred to the next run.",
+            flush=True,
+        )
 
     return {
         "generated": generated,
